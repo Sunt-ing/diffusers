@@ -39,7 +39,12 @@ from ..utils import (
     set_weights_and_activate_adapters,
 )
 from ..utils.peft_utils import _create_lora_config, _maybe_warn_for_unhandled_keys
-from .lora_base import _fetch_state_dict, _func_optionally_disable_offloading
+from .lora_base import (
+    _fetch_state_dict,
+    _func_optionally_disable_offloading,
+    _fuse_scale_lora_adapters,
+    _unfuse_scale_lora_adapters,
+)
 from .unet_loader_utils import _maybe_expand_lora_scales
 
 
@@ -673,7 +678,8 @@ class PeftAdapterMixin:
 
         if isinstance(module, BaseTunerLayer):
             if self.lora_scale != 1.0:
-                module.scale_layer(self.lora_scale)
+                adapters = adapter_names if adapter_names is not None else module.active_adapters
+                _fuse_scale_lora_adapters(module, adapters, self.lora_scale)
 
             # For BC with previous PEFT versions, we need to check the signature
             # of the `merge` method to see if it supports the `adapter_names` argument.
@@ -697,7 +703,12 @@ class PeftAdapterMixin:
         from peft.tuners.tuners_utils import BaseTunerLayer
 
         if isinstance(module, BaseTunerLayer):
+            fused_adapters = list(module.merged_adapters)
             module.unmerge()
+            # fuse_lora scaled these adapters; undo it so the live adapters return to their
+            # pre-fuse scale instead of staying scaled.
+            if fused_adapters and self.lora_scale != 1.0:
+                _unfuse_scale_lora_adapters(module, fused_adapters, self.lora_scale)
 
     def unload_lora(self):
         if not USE_PEFT_BACKEND:

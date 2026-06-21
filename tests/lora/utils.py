@@ -973,6 +973,64 @@ class PeftLoraLoaderMixinTests:
             "Fused lora should not change the output",
         )
 
+    def test_simple_inference_with_text_denoiser_lora_unfused_lora_scale(
+        self, expected_atol: float = 1e-3, expected_rtol: float = 1e-3
+    ):
+        """
+        fuse_lora(lora_scale != 1.0) followed by unfuse_lora must restore the adapter scale, so the
+        roundtrip leaves the output identical to the unfused adapter (the unscaled-on-unfuse bug).
+        """
+        components, text_lora_config, denoiser_lora_config = self.get_dummy_components()
+        pipe = self.pipeline_class(**components)
+        pipe = pipe.to(torch_device)
+        pipe.set_progress_bar_config(disable=None)
+        _, _, inputs = self.get_dummy_inputs(with_generator=False)
+
+        pipe, _ = self.add_adapters_to_pipeline(pipe, text_lora_config, denoiser_lora_config)
+        output_lora = pipe(**inputs, generator=torch.manual_seed(0))[0]
+
+        pipe.fuse_lora(components=self.pipeline_class._lora_loadable_modules, lora_scale=0.5)
+        output_fused = pipe(**inputs, generator=torch.manual_seed(0))[0]
+
+        pipe.unfuse_lora(components=self.pipeline_class._lora_loadable_modules)
+        output_unfused = pipe(**inputs, generator=torch.manual_seed(0))[0]
+
+        self.assertFalse(
+            np.allclose(output_lora, output_fused, atol=expected_atol, rtol=expected_rtol),
+            "Fusing with lora_scale != 1.0 should change the output",
+        )
+        self.assertTrue(
+            np.allclose(output_lora, output_unfused, atol=expected_atol, rtol=expected_rtol),
+            "unfuse_lora should restore the pre-fuse scale and output",
+        )
+
+    def test_fuse_lora_adapter_names_does_not_rescale_other_adapters(self):
+        """
+        fuse_lora(adapter_names=[subset]) must scale only the fused adapters, leaving the scale of the
+        other active adapters untouched (peft's scale_layer otherwise scales all active adapters).
+        """
+        from peft.tuners.tuners_utils import BaseTunerLayer
+
+        components, _, denoiser_lora_config = self.get_dummy_components()
+        pipe = self.pipeline_class(**components)
+        pipe = pipe.to(torch_device)
+        pipe.set_progress_bar_config(disable=None)
+
+        denoiser = pipe.transformer if self.unet_kwargs is None else pipe.unet
+        denoiser.add_adapter(denoiser_lora_config, "adapter-1")
+        denoiser.add_adapter(denoiser_lora_config, "adapter-2")
+        self.assertTrue(check_if_lora_correctly_set(denoiser), "Lora not correctly set in denoiser.")
+        pipe.set_adapters(["adapter-1", "adapter-2"])
+
+        def adapter_2_scales():
+            return [m.scaling["adapter-2"] for m in denoiser.modules() if isinstance(m, BaseTunerLayer)]
+
+        scales_before = adapter_2_scales()
+        denoiser_component = "transformer" if self.unet_kwargs is None else "unet"
+        pipe.fuse_lora(components=[denoiser_component], adapter_names=["adapter-1"], lora_scale=2.0)
+
+        self.assertEqual(scales_before, adapter_2_scales(), "Fusing adapter-1 must not rescale the active adapter-2")
+
     def test_simple_inference_with_text_denoiser_multi_adapter(self):
         """
         Tests a simple inference with lora attached to text encoder and unet, attaches

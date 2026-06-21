@@ -66,6 +66,21 @@ LORA_WEIGHT_NAME_SAFE = "pytorch_lora_weights.safetensors"
 LORA_ADAPTER_METADATA_KEY = "lora_adapter_metadata"
 
 
+def _fuse_scale_lora_adapters(module, adapters, scale):
+    # Scale only the adapters that are about to be merged so that fusing a subset of the active
+    # adapters never changes the scale of the others (peft's `scale_layer` scales all active ones).
+    for adapter in adapters:
+        if adapter in module.lora_A:
+            module.scaling[adapter] *= scale
+
+
+def _unfuse_scale_lora_adapters(module, adapters, scale):
+    # Undo the scale applied by `_fuse_scale_lora_adapters` so unfusing restores the pre-fuse scale.
+    for adapter in adapters:
+        if adapter in module.lora_A:
+            module.scaling[adapter] /= scale
+
+
 def fuse_text_encoder_lora(text_encoder, lora_scale=1.0, safe_fusing=False, adapter_names=None):
     """
     Fuses LoRAs for the text encoder.
@@ -86,7 +101,8 @@ def fuse_text_encoder_lora(text_encoder, lora_scale=1.0, safe_fusing=False, adap
     for module in text_encoder.modules():
         if isinstance(module, BaseTunerLayer):
             if lora_scale != 1.0:
-                module.scale_layer(lora_scale)
+                adapters = adapter_names if adapter_names is not None else module.active_adapters
+                _fuse_scale_lora_adapters(module, adapters, lora_scale)
 
             # For BC with previous PEFT versions, we need to check the signature
             # of the `merge` method to see if it supports the `adapter_names` argument.
@@ -481,6 +497,7 @@ class LoraBaseMixin:
 
     _lora_loadable_modules = []
     _merged_adapters = set()
+    _fused_lora_scale = 1.0
 
     @property
     def lora_scale(self) -> float:
@@ -597,6 +614,7 @@ class LoraBaseMixin:
         # Need to retrieve the names as `adapter_names` can be None. So we cannot directly use it
         # in `self._merged_adapters = self._merged_adapters | merged_adapter_names`.
         merged_adapter_names = set()
+        self._fused_lora_scale = lora_scale
         for fuse_component in components:
             if fuse_component not in self._lora_loadable_modules:
                 raise ValueError(f"{fuse_component} is not found in {self._lora_loadable_modules=}.")
@@ -671,7 +689,12 @@ class LoraBaseMixin:
                             for adapter in set(module.merged_adapters):
                                 if adapter and adapter in self._merged_adapters:
                                     self._merged_adapters = self._merged_adapters - {adapter}
+                            fused_adapters = list(module.merged_adapters)
                             module.unmerge()
+                            # fuse_lora scaled these adapters; undo it so the live adapters return
+                            # to their pre-fuse scale instead of staying scaled.
+                            if fused_adapters and self._fused_lora_scale != 1.0:
+                                _unfuse_scale_lora_adapters(module, fused_adapters, self._fused_lora_scale)
 
     def set_adapters(
         self,
